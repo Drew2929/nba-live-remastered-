@@ -1,0 +1,89 @@
+#version 460
+// NBA LIVE 14: how open each point is to the arena, and how much of its lamps it sees, asked with rays of the court,
+// the hoop and the players themselves. Half size. Out: open, lamps, whether the rays know this surface at all, feet from the eye.
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+layout(set = 0, binding = 1) uniform texture2D depth;             // full size, the card's own
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D result;
+layout(set = 0, binding = 3) uniform texture2D picture;           // the finished scene, still high dynamic range
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D glow; // light thrown here by what stands near; on the floor what it mirrors, then .w is 1
+layout(push_constant) uniform P {
+    vec4 eye[3];  // camera to world, rows
+    vec2 lens;    // 1 / the projection's scales
+    uvec2 size;
+    float reach, throwing;
+    uint rays, lamps;
+    vec2 feet;    // along the view = feet.x / (feet.y - depth)
+    float rough;  // how far the floor scatters what it mirrors
+    uint more;    // 1: thrown light, 2: the floor's mirror
+} p;
+vec3 at(ivec2 c) {
+    c = clamp(c, ivec2(0), ivec2(p.size) - 1);
+    float d = p.feet.x / max(p.feet.y - texelFetch(depth, c * 2, 0).x, 1e-6);
+    vec2 n = (vec2(c) + 0.25) / vec2(p.size) * 2.0 - 1.0;
+    return vec3(n.x * p.lens.x * d, -n.y * p.lens.y * d, -d);
+}
+float meet(vec3 from, vec3 to, float least, float most) { // feet to what is in the way, or -1
+    rayQueryEXT ray;
+    rayQueryInitializeEXT(ray, scene, gl_RayFlagsOpaqueEXT, 0xff, from, least, to, most);
+    while (rayQueryProceedEXT(ray)) {}
+    return rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionNoneEXT ? rayQueryGetIntersectionTEXT(ray, true) : -1.0;
+}
+mat3 turn; vec3 eye;
+// The colour the eye sees at a point of the world; .w 0 when it is hidden or outside the picture.
+vec4 seen_at(vec3 w) {
+    vec3 v = (w - eye) * turn; // turn's transpose
+    if (v.z > -0.5) return vec4(0.0);
+    vec2 n = vec2(v.x / (p.lens.x * -v.z), -v.y / (p.lens.y * -v.z)) * 0.5 + 0.5;
+    if (any(lessThan(n, vec2(0.002))) || any(greaterThan(n, vec2(0.998)))) return vec4(0.0);
+    ivec2 c = ivec2(n * vec2(p.size)); float off = abs(at(c).z - v.z);
+    if (off > 0.12 + 0.003 * -v.z) return vec4(0.0);
+    return vec4(min(texelFetch(picture, c * 2, 0).rgb, vec3(8.0)), 1.0);
+}
+void main() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(c, ivec2(p.size)))) return;
+    vec3 v = at(c); eye = vec3(p.eye[0].w, p.eye[1].w, p.eye[2].w);
+    imageStore(glow, c, vec4(0.0));
+    if (-v.z > 400.0) { imageStore(result, c, vec4(1.0, 1.0, 0.0, -v.z)); return; }
+    turn = mat3(vec3(p.eye[0].x, p.eye[1].x, p.eye[2].x), vec3(p.eye[0].y, p.eye[1].y, p.eye[2].y), vec3(p.eye[0].z, p.eye[1].z, p.eye[2].z));
+    vec3 seen = turn * v; float far = length(seen); vec3 look = seen / far;
+    // What the eye sees must be what the rays meet: the crowd and pictures with holes are not among the shapes.
+    float slack = 0.06 + 0.0025 * far, t0 = meet(eye, look, 0.5, far + slack);
+    if (t0 < far - slack) { imageStore(result, c, vec4(1.0, 1.0, 0.0, -v.z)); return; }
+    vec3 l = v - at(c - ivec2(1, 0)), r = at(c + ivec2(1, 0)) - v, u = v - at(c - ivec2(0, 1)), d = at(c + ivec2(0, 1)) - v;
+    vec3 n = normalize(cross(abs(l.z) < abs(r.z) ? l : r, abs(u.z) < abs(d.z) ? u : d));
+    if (dot(n, v) > 0.0) n = -n;
+    vec3 N = normalize(turn * n), o = eye + seen + N * (0.02 + 0.0009 * -v.z) - look * 0.0006 * -v.z;
+    vec3 T = normalize(abs(N.y) < 0.9 ? cross(N, vec3(0, 1, 0)) : cross(N, vec3(1, 0, 0))), B = cross(N, T);
+    // The smoothing after this looks at four by four points: sixteen turns of the same fan.
+    ivec2 q = c & 3; const uint order[16] = uint[16](0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
+    float turnby = (float(order[q.y * 4 + q.x]) + 0.5) / 16.0, shut = 0.0;
+    bool ground = N.y > 0.96 && o.y < 0.35; vec3 thrown = vec3(0.0);
+    for (uint i = 0; i < p.rays; ++i) {
+        float a = 6.2831853 * fract(float(i) * 0.61803399 + turnby), h = (float(i) + fract(turnby * 7.0 + 0.37)) / float(p.rays), s = sqrt(h);
+        vec3 w = T * (cos(a) * s) + B * (sin(a) * s) + N * sqrt(max(1.0 - h, 0.0));
+        float t = meet(o, w, 0.0, p.reach);
+        if (t < 0.0) continue;
+        if (!ground && (p.more & 1u) != 0u) { vec4 k = seen_at(o + w * t); thrown += k.rgb * k.w; }
+        t = 1.0 - t / p.reach; shut += t * t;
+    }
+    // The lamps hang in a wide frame over the court. The floor has the game's own shadows of the players already.
+    vec3 w = o; float got = 0.0, all = 0.0;
+    if (!ground) for (uint i = 0; i < p.lamps; ++i) {
+        float a = 6.2831853 * (float(i) + turnby) / float(p.lamps), s = 0.55 + 0.45 * fract(turnby * 5.0 + float(i) * 0.61803399);
+        vec3 to = normalize(vec3(cos(a) * 46.0 * s, 52.0, sin(a) * 30.0 * s) - w); float face = max(dot(N, to), 0.0);
+        if (face <= 0.0) continue;
+        all += face; if (meet(o, to, 0.0, p.throwing) < 0.0) got += face;
+    }
+    if (ground && (p.more & 2u) != 0u) {
+        vec3 up = vec3(0.0, 1.0, 0.0), m = reflect(look, up); float a = 6.2831853 * turnby, s = p.rough * fract(turnby * 3.0 + 0.5);
+        m = normalize(m + (vec3(1, 0, 0) * cos(a) + vec3(0, 0, 1) * sin(a)) * s);
+        float t = meet(o, m, 0.0, 14.0); vec4 k = t >= 0.0 ? seen_at(o + m * t) : vec4(0.0);
+        float edge = 1.0 - clamp(-look.y, 0.0, 1.0), e2 = edge * edge, fresnel = 0.04 + 0.96 * e2 * e2 * edge;
+        imageStore(glow, c, vec4(k.rgb * k.w * fresnel * (1.0 - max(t, 0.0) / 14.0), 1.0));
+    } else imageStore(glow, c, vec4(thrown / float(p.rays), 0.0));
+    imageStore(result, c, vec4(1.0 - shut / float(p.rays), all > 0.0 ? got / all : 1.0, 1.0, -v.z));
+}

@@ -1,0 +1,31 @@
+#version 460
+// NBA LIVE 14: a player's shape as his vertex shader poses it (four bones, matrices of 3 x 4), once more for the rays.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer O { float v[]; };
+layout(push_constant) uniform P {
+    F pos; F weight; U bone; F palette; O result;
+    uint pos_step, weight_step, bone_step, count; // words
+    uint wide, pad;
+    vec4 world[3]; // rows
+} p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) return;
+    uint a = i * p.pos_step;
+    vec4 v = vec4(p.pos.v[a], p.pos.v[a + 1], p.pos.v[a + 2], 1.0);
+    uint c = i * p.weight_step; // four numbers, four halves or four bytes
+    vec4 w = p.wide == 1u ? vec4(p.weight.v[c], p.weight.v[c + 1], p.weight.v[c + 2], p.weight.v[c + 3]) : p.wide == 2u ? vec4(unpackHalf2x16(floatBitsToUint(p.weight.v[c])), unpackHalf2x16(floatBitsToUint(p.weight.v[c + 1]))) : unpackUnorm4x8(floatBitsToUint(p.weight.v[c]));
+    uint b = p.bone.v[i * p.bone_step];
+    vec4 row[3] = vec4[3](vec4(0), vec4(0), vec4(0));
+    for (uint k = 0; k < 4; ++k) {
+        uint m = ((b >> (8 * k)) & 255u) * 12u;
+        for (uint r = 0; r < 3; ++r)
+            row[r] += w[k] * vec4(p.palette.v[m + 4 * r], p.palette.v[m + 4 * r + 1], p.palette.v[m + 4 * r + 2], p.palette.v[m + 4 * r + 3]);
+    }
+    vec4 q = vec4(dot(row[0], v), dot(row[1], v), dot(row[2], v), 1.0);
+    p.result.v[i * 3] = dot(p.world[0], q); p.result.v[i * 3 + 1] = dot(p.world[1], q); p.result.v[i * 3 + 2] = dot(p.world[2], q);
+}

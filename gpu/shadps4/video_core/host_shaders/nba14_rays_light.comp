@@ -1,0 +1,29 @@
+#version 460
+// NBA LIVE 14: the rays' answer over the finished picture (full size, still high dynamic range), before the game's own finish.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D depth;       // full size, the card's own depth
+layout(set = 0, binding = 1) uniform texture2D light;       // half size: open, lamps, known, feet
+layout(set = 0, binding = 2, r11f_g11f_b10f) uniform image2D picture;
+layout(set = 0, binding = 3) uniform texture2D glow;        // half size: thrown light, or what the floor mirrors (.w 1)
+layout(push_constant) uniform P { vec2 feet; uvec2 size; float open, power, lamps, lift, bounce, mirror; uint show; } p;
+void main() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(c, ivec2(p.size))) || p.show == 9u) return;
+    ivec2 to = c;
+    if (p.show == 7u) { if (c.x < int(p.size.x) / 2) return; c.x -= int(p.size.x) / 2; } // right half: the left half again, lit
+    float d = p.feet.x / max(p.feet.y - texelFetch(depth, c, 0).x, 1e-6);
+    vec2 h = vec2(c) * 0.5; ivec2 b = ivec2(floor(h)), top = textureSize(light, 0) - 1; vec2 f = h - vec2(b);
+    vec2 sum = vec2(0.0); vec4 near = vec4(0.0); float w = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        ivec2 o = ivec2(i & 1, i >> 1), q = clamp(b + o, ivec2(0), top); vec4 a = texelFetch(light, q, 0);
+        float off = (a.w - d) / (0.12 + 0.006 * d), k = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y) + 0.02;
+        k *= a.z * exp(-off * off); sum += a.xy * k; near += texelFetch(glow, q, 0) * k; w += k;
+    }
+    float known = smoothstep(0.0, 0.15, w); vec2 a = w > 1e-4 ? sum / w : vec2(1.0); near = w > 1e-4 ? near / w : vec4(0.0);
+    a = mix(vec2(1.0), a, known); near.rgb *= known;
+    vec3 was = imageLoad(picture, c).rgb, now = was * mix(1.0, pow(max(a.x, 0.0), p.power), p.open) * mix(1.0, a.y, p.lamps) * mix(1.0, p.lift, known);
+    now += near.w > 0.5 ? near.rgb * p.mirror : was * near.rgb * p.bounce;
+    if (p.show == 1u) now = vec3(a.x); else if (p.show == 2u) now = vec3(a.y); else if (p.show == 3u) now = vec3(known); else if (p.show == 4u) now = near.rgb * 4.0; else if (p.show == 5u) now = was * 0.25;
+    imageStore(picture, to, vec4(now, 1.0));
+}

@@ -1,0 +1,35 @@
+#version 460
+// NBA LIVE 14: takes the grain out of the rays' answer, along each surface and never across its edge.
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D depth;
+layout(set = 0, binding = 1) uniform texture2D from;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D result;
+layout(set = 0, binding = 3) uniform texture2D glow;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D glow_out;
+layout(push_constant) uniform P { vec2 lens; uvec2 size; vec2 feet; int first, apart; } p;
+vec3 at(ivec2 c) {
+    c = clamp(c, ivec2(0), ivec2(p.size) - 1);
+    float d = p.feet.x / max(p.feet.y - texelFetch(depth, c * 2, 0).x, 1e-6);
+    vec2 n = (vec2(c) + 0.25) / vec2(p.size) * 2.0 - 1.0;
+    return vec3(n.x * p.lens.x * d, -n.y * p.lens.y * d, -d);
+}
+void main() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(c, ivec2(p.size)))) return;
+    vec4 mine = texelFetch(from, c, 0);
+    vec4 shine = texelFetch(glow, c, 0);
+    if (mine.z < 0.5) { imageStore(result, c, mine); imageStore(glow_out, c, shine); return; }
+    vec3 v = at(c), l = v - at(c - ivec2(1, 0)), r = at(c + ivec2(1, 0)) - v, u = v - at(c - ivec2(0, 1)), d = at(c + ivec2(0, 1)) - v;
+    vec3 n = normalize(cross(abs(l.z) < abs(r.z) ? l : r, abs(u.z) < abs(d.z) ? u : d));
+    float wide = 1.0 / (0.05 + 0.0012 * -v.z); vec3 sum = vec3(0.0); vec4 lit = vec4(0.0);
+    for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) {
+        ivec2 q = c + (ivec2(x, y) + p.first) * p.apart;
+        if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ivec2(p.size)))) continue;
+        vec4 a = texelFetch(from, q, 0); float off = dot(n, at(q) - v) * wide;
+        float k = a.z * exp(-off * off); sum += vec3(a.xy, 1.0) * k;
+        vec4 g = texelFetch(glow, q, 0); if (g.w == shine.w) lit += vec4(g.rgb, 1.0) * k;
+    }
+    imageStore(glow_out, c, vec4(lit.w > 1e-3 ? lit.rgb / lit.w : shine.rgb, shine.w));
+    imageStore(result, c, vec4(sum.z > 1e-3 ? sum.xy / sum.z : mine.xy, 1.0, mine.w));
+}
